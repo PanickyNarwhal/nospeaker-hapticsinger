@@ -64,11 +64,19 @@ cd nospeaker
 ./nospeaker "hello there"            say anything
 ./nospeaker --voice Daniel "hello"   in another macOS voice
 ./nospeaker --sweep                  a rising tone, 100 Hz to 4 kHz
+./nospeaker --midi song.mid          play a MIDI file like Steam Controller Singer
 
+--channels 0,1                       MIDI channels to play (default 0,1, or "all")
+--transpose -12                      shift MIDI pitch in semitones (-48 to 48)
+--velocity                           scale motor strength by MIDI note velocity
+--poly                               allow chords within each channel (default mono)
+--repeat, -r                         loop MIDI playback until stopped
 --dark                               white on black
 --plain                              no visuals, plain text
 --external                           play through an external Magic Trackpad
 ```
+
+Like Steam Controller Singer, `--midi` plays MIDI channels 0 and 1 monophonically by default (automatically falling back to the first two populated non-drum channels if channels 0 and 1 are empty). In the player, press **Space** to pause, **r** to toggle repeat, and **q** / **Esc** / **Ctrl-C** to stop.
 
 ## 04 / needs
 

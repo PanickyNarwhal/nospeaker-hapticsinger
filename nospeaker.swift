@@ -7,7 +7,9 @@
 //   nospeaker                      the show: about a minute and a half, in the terminal
 //   nospeaker "any words"          say something
 //   nospeaker --sweep              a rising tone from 100 Hz to 4 kHz
+//   nospeaker --midi song.mid      play a MIDI file like Steam Controller Singer
 //   options                        --voice <name> (any voice from `say -v '?'`), --dark, --plain, --external
+//                                  MIDI: --channels <list|all>, --transpose <n>, --velocity, --poly, --repeat
 //
 // How it talks: macOS's own voice (`say`) speaks the line into memory. Every 10 ms, linear prediction finds
 // the voice's two strongest resonances (formants), its loudness and its pitch. The motor plays those two
@@ -463,7 +465,7 @@ func voiceTones(_ f: Frame) -> [(hz: Double, amp: Double)] {
 
 // MARK: - Live state shared with the screen
 
-enum Scene { case intro, heart, sweep, talk, sing, beat, rap, yourTurn, touch, say, outro }
+enum Scene { case intro, heart, sweep, talk, sing, beat, rap, yourTurn, touch, say, outro, midi }
 
 struct LiveState {
     var scene: Scene = .intro
@@ -481,6 +483,17 @@ struct LiveState {
     // Say anything: what's being typed, and where it is (typing, preparing, speaking).
     var inputActive = false, inputText = "", inputSubmitted = false, inputDone = false
     var sayStatus = "typing", sayCount = 0
+    // MIDI singer (Steam Controller Singer mode).
+    var midiTitle = ""
+    var midiElapsed = 0.0, midiDuration = 0.0, midiBpm = 120.0
+    var midiChannels: [Int] = [0, 1]
+    var midiChannelNotes: [Int: (note: Int, hz: Double)] = [:]
+    var midiActiveNotes: [(channel: Int, note: Int, hz: Double)] = []
+    var midiMinNote = 48, midiMaxNote = 84
+    var midiPaused = false, midiRepeat = false
+    var midiTranspose = 0, midiPoly = false, midiVelocity = false
+    var midiLoopCount = 1
+    var midiInfo = ""
     var muted: Bool? = nil
     var actuations = 0
     var started = 0.0
@@ -738,6 +751,17 @@ func noteName(_ f: Double) -> String {
     return names[(midi % 12 + 12) % 12] + String(midi / 12 - 1)
 }
 
+func midiHz(_ note: Int, bendSemitones: Double = 0) -> Double {
+    440.0 * pow(2.0, (Double(note - 69) + bendSemitones) / 12.0)
+}
+
+func midiNoteName(_ midi: Int) -> String {
+    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let idx = (midi % 12 + 12) % 12
+    let octave = Int(floor(Double(midi) / 12.0)) - 1
+    return names[idx] + String(octave)
+}
+
 /// A sparkle to close: an arpeggio up, then the motor's purest note.
 func sparkle() {
     for n in ["A5", "C6", "E6", "A6", "C7"] where !stopRequested {
@@ -786,6 +810,719 @@ func sayAnything() {
         pause(0.6)
     }
     live { $0.inputActive = false }
+}
+
+// MARK: - MIDI singer (Steam Controller Singer mode)
+
+struct MidiNote {
+    let startTick: Int
+    let endTick: Int
+    var startTime: Double
+    var endTime: Double
+    let channel: Int
+    let note: Int
+    let velocity: Int
+}
+
+struct MidiTempoPoint {
+    let tick: Int
+    let time: Double
+    let usPerQuarter: Int
+}
+
+struct MidiPitchBend {
+    let tick: Int
+    var time: Double
+    let channel: Int
+    let semitones: Double
+}
+
+struct MidiSong {
+    let format: Int
+    let division: UInt16
+    let notes: [MidiNote]
+    let pitchBends: [MidiPitchBend]
+    let tempoMap: [MidiTempoPoint]
+    let duration: Double
+    let title: String?
+    let channelCounts: [Int]
+}
+
+enum MidiParseError: Error {
+    case unreadable(String)
+    case invalidHeader
+    case truncated
+    case empty
+}
+
+struct MidiPlaybackOptions {
+    var channels: [Int]
+    var fallbackNote: String?
+    var transpose: Int
+    var useVelocity: Bool
+    var polyphonic: Bool
+    var repeatSong: Bool
+}
+
+func midiU16(_ b: [UInt8], _ i: Int) -> UInt16 {
+    (UInt16(b[i]) << 8) | UInt16(b[i + 1])
+}
+
+func midiU32(_ b: [UInt8], _ i: Int) -> UInt32 {
+    (UInt32(b[i]) << 24) | (UInt32(b[i + 1]) << 16) | (UInt32(b[i + 2]) << 8) | UInt32(b[i + 3])
+}
+
+func midiTag(_ b: [UInt8], _ i: Int) -> String {
+    String(bytes: b[i..<(i + 4)], encoding: .ascii) ?? ""
+}
+
+func readVLQ(_ b: [UInt8], _ p: inout Int, limit: Int) -> Int? {
+    var val = 0
+    for _ in 0..<4 {
+        guard p < limit else { return nil }
+        let byte = b[p]
+        p += 1
+        val = (val << 7) | Int(byte & 0x7F)
+        if (byte & 0x80) == 0 { return val }
+    }
+    return nil
+}
+
+func parseMidiFile(at path: String) throws -> MidiSong {
+    let data: Data
+    do {
+        data = try Data(contentsOf: URL(fileURLWithPath: path))
+    } catch {
+        throw MidiParseError.unreadable(error.localizedDescription)
+    }
+    let bytes = [UInt8](data)
+    guard bytes.count >= 14 else { throw MidiParseError.invalidHeader }
+
+    var pos = 0
+    if midiTag(bytes, 0) == "RIFF" {
+        var found: Int? = nil
+        let searchLimit = min(bytes.count - 4, 64)
+        if searchLimit >= 0 {
+            for i in 0...searchLimit {
+                if midiTag(bytes, i) == "MThd" { found = i; break }
+            }
+        }
+        guard let start = found else { throw MidiParseError.invalidHeader }
+        pos = start
+    }
+
+    guard pos + 14 <= bytes.count, midiTag(bytes, pos) == "MThd" else {
+        throw MidiParseError.invalidHeader
+    }
+    let hdrLen = Int(midiU32(bytes, pos + 4))
+    guard hdrLen >= 6, pos + 8 + hdrLen <= bytes.count else {
+        throw MidiParseError.invalidHeader
+    }
+    let format = Int(midiU16(bytes, pos + 8))
+    let numTracks = Int(midiU16(bytes, pos + 10))
+    let division = midiU16(bytes, pos + 12)
+    guard (0...2).contains(format), division != 0 else {
+        throw MidiParseError.invalidHeader
+    }
+    pos += 8 + hdrLen
+
+    var rawNotes: [MidiNote] = []
+    var rawBends: [MidiPitchBend] = []
+    var rawTempos: [(tick: Int, order: Int, usPerQuarter: Int)] = []
+    var tempoOrder = 0
+    var trackNames: [String] = []
+    var tracksRead = 0
+
+    while pos + 8 <= bytes.count && tracksRead < max(1, numTracks) {
+        let chunkTag = midiTag(bytes, pos)
+        let chunkLenU = midiU32(bytes, pos + 4)
+        let chunkStart = pos + 8
+        let chunkLen = Int(min(Int64(bytes.count - chunkStart), Int64(chunkLenU)))
+        let chunkEnd = chunkStart + chunkLen
+        if chunkTag != "MTrk" {
+            pos = chunkEnd
+            continue
+        }
+        tracksRead += 1
+        var tp = chunkStart
+        var tick = 0
+        var runningStatus: UInt8 = 0
+        var openNotes: [Int: [(tick: Int, vel: Int)]] = [:]
+
+        func closeNote(_ ch: Int, _ n: Int, at endTick: Int) {
+            let key = (ch << 8) | n
+            guard var q = openNotes[key], !q.isEmpty else { return }
+            let start = q.removeFirst()
+            openNotes[key] = q.isEmpty ? nil : q
+            if endTick > start.tick {
+                rawNotes.append(MidiNote(
+                    startTick: start.tick, endTick: endTick,
+                    startTime: 0, endTime: 0,
+                    channel: ch, note: n, velocity: start.vel
+                ))
+            }
+        }
+
+        while tp < chunkEnd {
+            guard let delta = readVLQ(bytes, &tp, limit: chunkEnd) else { break }
+            tick += delta
+            guard tp < chunkEnd else { break }
+            let b = bytes[tp]
+            let status: UInt8
+            if (b & 0x80) != 0 {
+                status = b
+                tp += 1
+                if status < 0xF0 { runningStatus = status }
+            } else {
+                guard runningStatus != 0 else { break }
+                status = runningStatus
+            }
+
+            if status == 0xFF {
+                runningStatus = 0
+                guard tp < chunkEnd else { break }
+                let metaType = bytes[tp]
+                tp += 1
+                guard let len = readVLQ(bytes, &tp, limit: chunkEnd) else { break }
+                let dataEnd = min(chunkEnd, tp + len)
+                if metaType == 0x2F {
+                    tp = chunkEnd
+                    break
+                } else if metaType == 0x51, dataEnd - tp >= 3 {
+                    let us = (Int(bytes[tp]) << 16) | (Int(bytes[tp + 1]) << 8) | Int(bytes[tp + 2])
+                    if us > 0 {
+                        rawTempos.append((tick: tick, order: tempoOrder, usPerQuarter: us))
+                        tempoOrder += 1
+                    }
+                } else if metaType == 0x03, dataEnd > tp {
+                    if let s = String(bytes: bytes[tp..<dataEnd], encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                        trackNames.append(s)
+                    }
+                }
+                tp = dataEnd
+            } else if status == 0xF0 || status == 0xF7 {
+                runningStatus = 0
+                guard let len = readVLQ(bytes, &tp, limit: chunkEnd) else { break }
+                tp = min(chunkEnd, tp + len)
+            } else if status >= 0xF1 {
+                runningStatus = 0
+                if status == 0xF2 { tp = min(chunkEnd, tp + 2) }
+                else if status == 0xF3 { tp = min(chunkEnd, tp + 1) }
+            } else {
+                let kind = status & 0xF0
+                let ch = Int(status & 0x0F)
+                let need = (kind == 0xC0 || kind == 0xD0) ? 1 : 2
+                guard tp + need <= chunkEnd else { tp = chunkEnd; break }
+                let d1 = bytes[tp]
+                let d2: UInt8 = need == 2 ? bytes[tp + 1] : 0
+                tp += need
+                switch kind {
+                case 0x80:
+                    closeNote(ch, Int(d1 & 0x7F), at: tick)
+                case 0x90:
+                    let n = Int(d1 & 0x7F)
+                    let v = Int(d2 & 0x7F)
+                    if v == 0 {
+                        closeNote(ch, n, at: tick)
+                    } else {
+                        let key = (ch << 8) | n
+                        openNotes[key, default: []].append((tick: tick, vel: v))
+                    }
+                case 0xB0:
+                    let cc = Int(d1 & 0x7F)
+                    if cc == 120 || cc == 123 {
+                        let keys = openNotes.keys.filter { ($0 >> 8) == ch }
+                        for key in keys {
+                            if let q = openNotes.removeValue(forKey: key) {
+                                let n = key & 0xFF
+                                for start in q where tick > start.tick {
+                                    rawNotes.append(MidiNote(
+                                        startTick: start.tick, endTick: tick,
+                                        startTime: 0, endTime: 0,
+                                        channel: ch, note: n, velocity: start.vel
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                case 0xE0:
+                    let raw14 = Int(d1 & 0x7F) | (Int(d2 & 0x7F) << 7)
+                    let semis = (Double(raw14) - 8192.0) / 8192.0 * 2.0
+                    rawBends.append(MidiPitchBend(tick: tick, time: 0, channel: ch, semitones: semis))
+                default:
+                    break
+                }
+            }
+        }
+
+        for (key, q) in openNotes {
+            let ch = key >> 8
+            let n = key & 0xFF
+            for start in q where tick > start.tick {
+                rawNotes.append(MidiNote(
+                    startTick: start.tick, endTick: tick,
+                    startTime: 0, endTime: 0,
+                    channel: ch, note: n, velocity: start.vel
+                ))
+            }
+        }
+        pos = chunkEnd
+    }
+
+    if numTracks > 0 && tracksRead == 0 { throw MidiParseError.truncated }
+    guard !rawNotes.isEmpty else { throw MidiParseError.empty }
+
+    let isSmpte = (division & 0x8000) != 0
+    var tempoMap: [MidiTempoPoint] = [MidiTempoPoint(tick: 0, time: 0.0, usPerQuarter: 500_000)]
+    var smpteSecondsPerTick = 0.0
+    var ppqn = 480.0
+
+    if isSmpte {
+        let smpteByte = Int8(bitPattern: UInt8(division >> 8))
+        let fpsRaw = -Int(smpteByte)
+        let fps: Double = (fpsRaw == 29) ? 29.97 : Double(max(1, fpsRaw))
+        let ticksPerFrame = Double(max(1, Int(division & 0x00FF)))
+        smpteSecondsPerTick = 1.0 / (fps * ticksPerFrame)
+    } else {
+        ppqn = Double(division & 0x7FFF)
+        let sortedTempos = rawTempos.sorted {
+            $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order
+        }
+        for t in sortedTempos {
+            if t.tick == 0 {
+                tempoMap[0] = MidiTempoPoint(tick: 0, time: 0.0, usPerQuarter: t.usPerQuarter)
+            } else if t.tick == tempoMap[tempoMap.count - 1].tick {
+                let lastTime = tempoMap[tempoMap.count - 1].time
+                tempoMap[tempoMap.count - 1] = MidiTempoPoint(tick: t.tick, time: lastTime, usPerQuarter: t.usPerQuarter)
+            } else {
+                let prev = tempoMap[tempoMap.count - 1]
+                let dt = Double(t.tick - prev.tick) * (Double(prev.usPerQuarter) / 1_000_000.0) / ppqn
+                tempoMap.append(MidiTempoPoint(tick: t.tick, time: prev.time + dt, usPerQuarter: t.usPerQuarter))
+            }
+        }
+    }
+
+    func tickToTime(_ tick: Int) -> Double {
+        if isSmpte { return Double(tick) * smpteSecondsPerTick }
+        var lo = 0, hi = tempoMap.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if tempoMap[mid].tick <= tick { lo = mid } else { hi = mid - 1 }
+        }
+        let p = tempoMap[lo]
+        return p.time + Double(tick - p.tick) * (Double(p.usPerQuarter) / 1_000_000.0) / ppqn
+    }
+
+    var channelCounts = [Int](repeating: 0, count: 16)
+    var notes = [MidiNote]()
+    notes.reserveCapacity(rawNotes.count)
+    for var n in rawNotes {
+        n.startTime = tickToTime(n.startTick)
+        n.endTime = tickToTime(n.endTick)
+        if n.endTime > n.startTime {
+            notes.append(n)
+            if (0..<16).contains(n.channel) { channelCounts[n.channel] += 1 }
+        }
+    }
+    guard !notes.isEmpty else { throw MidiParseError.empty }
+    notes.sort {
+        if $0.startTime != $1.startTime { return $0.startTime < $1.startTime }
+        if $0.channel != $1.channel { return $0.channel < $1.channel }
+        return $0.note < $1.note
+    }
+
+    var bends = [MidiPitchBend]()
+    bends.reserveCapacity(rawBends.count)
+    for var b in rawBends {
+        b.time = tickToTime(b.tick)
+        bends.append(b)
+    }
+    bends.sort { $0.time != $1.time ? $0.time < $1.time : $0.channel < $1.channel }
+
+    let duration = notes.map(\.endTime).max() ?? 0.0
+    return MidiSong(
+        format: format,
+        division: division,
+        notes: notes,
+        pitchBends: bends,
+        tempoMap: tempoMap,
+        duration: duration,
+        title: trackNames.first,
+        channelCounts: channelCounts
+    )
+}
+
+func parseChannelSpec(_ raw: String) -> [Int]? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if trimmed == "all" {
+        return [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]
+    }
+    let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+    guard !parts.isEmpty else { return nil }
+    var out: [Int] = []
+    var seen = Set<Int>()
+    for part in parts {
+        let token = part.trimmingCharacters(in: .whitespaces)
+        guard let ch = Int(token), (0...15).contains(ch) else { return nil }
+        if !seen.contains(ch) {
+            seen.insert(ch)
+            out.append(ch)
+        }
+    }
+    return out.isEmpty ? nil : out
+}
+
+func resolveMidiChannels(_ song: MidiSong, requested: [Int]?) -> (channels: [Int], fallbackNote: String?) {
+    if let requested { return (requested, nil) }
+    if song.channelCounts[0] > 0 || song.channelCounts[1] > 0 {
+        return ([0, 1], nil)
+    }
+    let nonDrum = (0..<16).filter { $0 != 9 && song.channelCounts[$0] > 0 }
+    if !nonDrum.isEmpty {
+        let picked = Array(nonDrum.prefix(2))
+        let list = picked.map(String.init).joined(separator: ",")
+        return (picked, "ch 0–1 empty; using ch \(list)")
+    }
+    let any = (0..<16).filter { song.channelCounts[$0] > 0 }
+    let picked = any.isEmpty ? [0, 1] : Array(any.prefix(2))
+    let list = picked.map(String.init).joined(separator: ",")
+    return (picked, "ch 0–1 empty; using ch \(list)")
+}
+
+func bpmAt(_ time: Double, in tempoMap: [MidiTempoPoint]) -> Double {
+    guard !tempoMap.isEmpty else { return 120.0 }
+    var lo = 0, hi = tempoMap.count - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if tempoMap[mid].time <= time { lo = mid } else { hi = mid - 1 }
+    }
+    return 60_000_000.0 / Double(max(1, tempoMap[lo].usPerQuarter))
+}
+
+func midiTonesForActive(
+    _ active: [(channel: Int, note: Int, velocity: Int, hz: Double)],
+    useVelocity: Bool
+) -> (tones: [(hz: Double, amp: Double)], level: Float) {
+    var tones: [(hz: Double, amp: Double)] = []
+    var maxWeight = 0.0
+    for item in active {
+        let f = item.hz
+        guard f >= 20.0 && f <= 4300.0 else { continue }
+        let w = useVelocity ? pow(Double(max(1, item.velocity)) / 127.0, 0.7) : 1.0
+        maxWeight = max(maxWeight, w)
+        if f < 100.0 {
+            if f >= 60.0 {
+                tones.append((f, w * 0.25))
+                tones.append((f * 2.0, w * 0.45))
+                tones.append((f * 3.0, w * 0.30))
+            } else {
+                var m = 2
+                while Double(m) * f < 100.0 { m += 1 }
+                tones.append((Double(m) * f, w * 0.60))
+                tones.append((Double(m + 1) * f, w * 0.40))
+            }
+        } else {
+            tones.append((f, w))
+        }
+    }
+    guard !tones.isEmpty else { return ([], 0) }
+    tones.sort { $0.amp > $1.amp }
+    let capped = Array(tones.prefix(6))
+    let level: Float = useVelocity ? Float(min(1.0, max(0.15, maxWeight))) : 1.0
+    return (capped, level)
+}
+
+func formatTime(_ seconds: Double) -> String {
+    let s = max(0, Int(seconds.rounded(.down)))
+    return "\(s / 60):" + String(format: "%02d", s % 60)
+}
+
+enum MidiTimelineKind: Int { case noteOff = 0, pitchBend = 1, noteOn = 2 }
+
+struct MidiTimelineEvent {
+    let time: Double
+    let kind: MidiTimelineKind
+    let channel: Int
+    let id: Int
+    let note: Int
+    let velocity: Int
+    let duration: Double
+    let bend: Double
+}
+
+func playMidi(_ song: MidiSong, path: String, options: MidiPlaybackOptions, visuals: Bool) {
+    let chSet = Set(options.channels)
+    let filteredNotes = song.notes.filter { chSet.contains($0.channel) }
+    let filteredBends = song.pitchBends.filter { chSet.contains($0.channel) }
+    let duration = filteredNotes.map(\.endTime).max() ?? song.duration
+    let fileName = URL(fileURLWithPath: path).lastPathComponent
+    let title = (song.title?.isEmpty == false) ? song.title! : fileName
+
+    var minNote = 127, maxNote = 0
+    for n in filteredNotes {
+        let tNote = max(0, min(127, n.note + options.transpose))
+        minNote = min(minNote, tNote)
+        maxNote = max(maxNote, tNote)
+    }
+    if minNote > maxNote { minNote = 48; maxNote = 72 }
+    while maxNote - minNote < 12 {
+        if minNote > 0 { minNote -= 1 }
+        if maxNote - minNote < 12 && maxNote < 127 { maxNote += 1 }
+        if minNote == 0 && maxNote == 127 { break }
+    }
+
+    var timeline: [MidiTimelineEvent] = []
+    timeline.reserveCapacity(filteredNotes.count * 2 + filteredBends.count)
+    for (idx, n) in filteredNotes.enumerated() {
+        let dur = n.endTime - n.startTime
+        timeline.append(MidiTimelineEvent(
+            time: n.startTime, kind: .noteOn, channel: n.channel,
+            id: idx, note: n.note, velocity: n.velocity, duration: dur, bend: 0
+        ))
+        timeline.append(MidiTimelineEvent(
+            time: n.endTime, kind: .noteOff, channel: n.channel,
+            id: idx, note: n.note, velocity: 0, duration: dur, bend: 0
+        ))
+    }
+    for (idx, b) in filteredBends.enumerated() {
+        timeline.append(MidiTimelineEvent(
+            time: b.time, kind: .pitchBend, channel: b.channel,
+            id: idx, note: 0, velocity: 0, duration: 0, bend: b.semitones
+        ))
+    }
+    timeline.sort {
+        if $0.time != $1.time { return $0.time < $1.time }
+        if $0.kind.rawValue != $1.kind.rawValue { return $0.kind.rawValue < $1.kind.rawValue }
+        return $0.id < $1.id
+    }
+
+    let startBpm = bpmAt(0, in: song.tempoMap)
+    live {
+        $0.started = now()
+        $0.scene = .midi
+        $0.part = 1
+        $0.partName = "MIDI"
+        $0.midiTitle = title
+        $0.midiElapsed = 0
+        $0.midiDuration = duration
+        $0.midiBpm = startBpm
+        $0.midiChannels = options.channels
+        $0.midiChannelNotes = [:]
+        $0.midiActiveNotes = []
+        $0.midiMinNote = minNote
+        $0.midiMaxNote = maxNote
+        $0.midiPaused = false
+        $0.midiRepeat = options.repeatSong
+        $0.midiTranspose = options.transpose
+        $0.midiPoly = options.polyphonic
+        $0.midiVelocity = options.useVelocity
+        $0.midiLoopCount = 1
+        $0.midiInfo = options.fallbackNote ?? ""
+    }
+
+    if visuals {
+        takeTerminal()
+        startKeys()
+        startRenderer()
+    } else {
+        let chList = options.channels.map(String.init).joined(separator: ", ")
+        var modeParts: [String] = []
+        if options.transpose != 0 { modeParts.append("transpose \(options.transpose > 0 ? "+\(options.transpose)" : "\(options.transpose)")") }
+        if options.useVelocity { modeParts.append("velocity") }
+        if options.polyphonic { modeParts.append("poly") }
+        if options.repeatSong { modeParts.append("repeat") }
+        print("")
+        print("  nospeaker · MIDI singer (Steam Controller Singer mode)")
+        print("    file      \(fileName)" + (title != fileName ? " (\(title))" : ""))
+        print("    duration  \(formatTime(duration))   bpm  \(Int(startBpm.rounded()))   channels  \(chList)")
+        if !modeParts.isEmpty { print("    options   \(modeParts.joined(separator: " · "))") }
+        if let fb = options.fallbackNote { print("    note      \(fb)") }
+        print("    press Ctrl-C to stop")
+        print("")
+    }
+
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+    let plainTTY = !visuals && isatty(STDOUT_FILENO) == 1
+    var loopCount = 1
+
+    repeat {
+        var activeStack: [Int: [(id: Int, note: Int, velocity: Int)]] = [:]
+        var channelBend: [Int: Double] = [:]
+        var lastNoteOffByChannel: [Int: (note: Int, time: Double)] = [:]
+        var articulateUntil: [Int: Double] = [:]
+        var idx = 0
+        var t = 0.0
+        var start = mach_absolute_time()
+        var lastPlainPrint = -1.0
+
+        live {
+            $0.midiElapsed = 0
+            $0.midiBpm = startBpm
+            $0.midiChannelNotes = [:]
+            $0.midiActiveNotes = []
+            $0.midiLoopCount = loopCount
+        }
+
+        while t < duration - 0.0005 && !stopRequested {
+            if snapshot().midiPaused {
+                let pauseStart = mach_absolute_time()
+                while snapshot().midiPaused && !stopRequested { usleep(10_000) }
+                if stopRequested { break }
+                start &+= (mach_absolute_time() - pauseStart)
+                continue
+            }
+
+            while idx < timeline.count && timeline[idx].time <= t + 0.0005 {
+                let ev = timeline[idx]
+                idx += 1
+                switch ev.kind {
+                case .noteOff:
+                    if var stack = activeStack[ev.channel] {
+                        let wasTop = stack.last?.id == ev.id
+                        if let pos = stack.firstIndex(where: { $0.id == ev.id }) {
+                            stack.remove(at: pos)
+                            activeStack[ev.channel] = stack.isEmpty ? nil : stack
+                            if wasTop || options.polyphonic {
+                                lastNoteOffByChannel[ev.channel] = (note: ev.note, time: ev.time)
+                            }
+                        }
+                    }
+                case .pitchBend:
+                    channelBend[ev.channel] = ev.bend
+                case .noteOn:
+                    if let prev = lastNoteOffByChannel[ev.channel],
+                       prev.note == ev.note,
+                       ev.time - prev.time <= 0.015,
+                       ev.duration >= 0.04 {
+                        articulateUntil[ev.channel] = t + 0.012
+                    }
+                    activeStack[ev.channel, default: []].append((id: ev.id, note: ev.note, velocity: ev.velocity))
+                }
+            }
+
+            for ch in options.channels {
+                if let art = articulateUntil[ch], art <= t + 0.0005 {
+                    articulateUntil[ch] = nil
+                }
+            }
+
+            var channelNotes: [Int: (note: Int, hz: Double)] = [:]
+            var activeDisplay: [(channel: Int, note: Int, hz: Double)] = []
+            var activeForSynth: [(channel: Int, note: Int, velocity: Int, hz: Double)] = []
+
+            for ch in options.channels {
+                let stack = activeStack[ch] ?? []
+                guard !stack.isEmpty else { continue }
+                let bend = channelBend[ch] ?? 0.0
+                let mutedForArt = (articulateUntil[ch] ?? -1.0) > t + 0.0005
+
+                if options.polyphonic {
+                    for item in stack {
+                        let tNote = max(0, min(127, item.note + options.transpose))
+                        let f = midiHz(tNote, bendSemitones: bend)
+                        activeDisplay.append((channel: ch, note: tNote, hz: f))
+                        if !mutedForArt {
+                            activeForSynth.append((channel: ch, note: tNote, velocity: item.velocity, hz: f))
+                        }
+                    }
+                    if let top = stack.last {
+                        let tNote = max(0, min(127, top.note + options.transpose))
+                        channelNotes[ch] = (tNote, midiHz(tNote, bendSemitones: bend))
+                    }
+                } else if let top = stack.last {
+                    let tNote = max(0, min(127, top.note + options.transpose))
+                    let f = midiHz(tNote, bendSemitones: bend)
+                    channelNotes[ch] = (tNote, f)
+                    activeDisplay.append((channel: ch, note: tNote, hz: f))
+                    if !mutedForArt {
+                        activeForSynth.append((channel: ch, note: tNote, velocity: top.velocity, hz: f))
+                    }
+                }
+            }
+
+            let curBpm = bpmAt(t, in: song.tempoMap)
+            live {
+                $0.midiElapsed = t
+                $0.midiBpm = curBpm
+                $0.midiChannelNotes = channelNotes
+                $0.midiActiveNotes = activeDisplay
+                $0.midiLoopCount = loopCount
+            }
+
+            if plainTTY && (t - lastPlainPrint >= 0.065 || lastPlainPrint < 0) {
+                lastPlainPrint = t
+                var line: String
+                if options.channels.count == 2 {
+                    let c0 = options.channels[0], c1 = options.channels[1]
+                    func fmt(_ ch: Int) -> String {
+                        if let info = channelNotes[ch] {
+                            let rawName = midiNoteName(info.note)
+                            let n = rawName + String(repeating: " ", count: max(0, 4 - rawName.count))
+                            return "ch\(ch): \(n) (\(String(format: "%4.0f", info.hz)) Hz)"
+                        }
+                        return "ch\(ch): --   (   -   )"
+                    }
+                    line = "  \(fmt(c0))  |  \(fmt(c1))  [\(formatTime(t)) / \(formatTime(duration))]"
+                } else {
+                    let notesStr: String
+                    if activeDisplay.isEmpty {
+                        notesStr = "--"
+                    } else {
+                        notesStr = activeDisplay.prefix(4).map { "ch\($0.channel):\(midiNoteName($0.note))" }.joined(separator: " ")
+                    }
+                    line = "  \(notesStr)  [\(formatTime(t)) / \(formatTime(duration))]"
+                }
+                if snapshot().midiRepeat && loopCount > 1 { line += "  #\(loopCount)" }
+                print("\r\(line)\u{1B}[K", terminator: "")
+                fflush(stdout)
+            }
+
+            var nextWake = duration
+            if idx < timeline.count { nextWake = min(nextWake, timeline[idx].time) }
+            for ch in options.channels {
+                if let art = articulateUntil[ch], art > t + 0.0005 {
+                    nextWake = min(nextWake, art)
+                }
+            }
+
+            let (tones, level) = midiTonesForActive(activeForSynth, useVelocity: options.useVelocity)
+            let dt = max(0.0005, nextWake - t)
+            let step: Double
+            if tones.isEmpty {
+                step = min(0.02, dt)
+            } else {
+                let firstHz = activeForSynth[0].hz
+                let primaryHz = firstHz >= 100.0 ? firstHz : tones[0].hz
+                let ideal = min(0.055, max(1.0, (0.04 * primaryHz).rounded()) / primaryHz)
+                step = min(ideal, dt)
+                if step >= 0.002 {
+                    play(tones, ms: step * 1000.0, level: level)
+                }
+            }
+            t += step
+            waitUntil(start + UInt64(t * ticksPerSecond))
+        }
+
+        if stopRequested { break }
+        if snapshot().midiRepeat { loopCount += 1 } else { break }
+    } while !stopRequested
+
+    if plainTTY {
+        print("")
+        fflush(stdout)
+    }
+
+    let s = snapshot()
+    if visuals {
+        stopRenderer()
+        restoreTerminal()
+    }
+    let elapsed = Int(now() - s.started)
+    let vibrations = NumberFormatter.localizedString(from: NSNumber(value: s.actuations), number: .decimal)
+    let stateLabel = stopRequested ? "stopped" : "completed"
+    let loopInfo = loopCount > 1 ? " · \(loopCount) loops" : ""
+    print("\n  \(stateLabel) · \(title) · \(elapsed / 60):" + String(format: "%02d", elapsed % 60) + loopInfo + " · \(vibrations) vibrations · 0 speakers used\n")
 }
 
 // MARK: - Terminal
@@ -1002,9 +1739,24 @@ let scrollText = "      ·  a90.com presents  NO SPEAKER  ·    the trackpad has
 
 // Screen memory owned by the render thread.
 var rollHistory = [Int](repeating: -1, count: 62)
+var midiRollCols = [[UInt8]](repeating: [UInt8](repeating: 0, count: 6), count: 62)
 var trail: [(x: Double, y: Double)] = []
 func remember(_ s: LiveState, _ t: Double) {
     rollHistory.removeFirst(); rollHistory.append(s.scene == .sing && t - s.lastPlay < 0.1 ? s.noteRow : -1)
+    if s.scene == .midi && !s.midiPaused {
+        var col = [UInt8](repeating: 0, count: 6)
+        let span = max(1, s.midiMaxNote - s.midiMinNote)
+        let primaryCh = s.midiChannels.first ?? 0
+        for item in s.midiActiveNotes {
+            let clamped = max(s.midiMinNote, min(s.midiMaxNote, item.note))
+            let norm = Double(clamped - s.midiMinNote) / Double(span)
+            let row = max(0, min(5, 5 - Int((norm * 5.0).rounded())))
+            let bit: UInt8 = item.channel == primaryCh ? 1 : 2
+            col[row] |= bit
+        }
+        midiRollCols.removeFirst()
+        midiRollCols.append(col)
+    }
     if s.scene == .touch, s.touchDown { trail.append((s.touchX, s.touchY)); if trail.count > 14 { trail.removeFirst() } }
 }
 
@@ -1030,13 +1782,15 @@ func draw(_ cv: Canvas, _ s: LiveState, _ t: Double) {
     case .touch: drawTouch(cv, s, t)
     case .say: drawSay(cv, s, t)
     case .outro: drawOutro(cv, s, t)
+    case .midi: drawMidi(cv, s, t)
     default: break
     }
 
     // Status bar: the part, the motor, and the proof.
-    let badge = String(format: " %02d/%02d ", s.part, partCount)
+    let badge = s.scene == .midi ? " MIDI " : String(format: " %02d/%02d ", s.part, partCount)
+    let statusLabel = s.scene == .midi ? (s.midiPaused ? "PAUSED" : s.midiRepeat ? "LOOP" : "SINGING") : s.partName
     cv.text(1, 21, badge, paperC, bg: inkC, bold: true)
-    cv.text(1 + badge.count + 1, 21, s.partName, inkC, bold: true)
+    cv.text(1 + badge.count + 1, 21, statusLabel, inkC, bold: true)
     let active = t - s.lastPlay < 0.08
     cv.text(24, 21, "motor", dimC)
     cv.text(30, 21, active ? String(format: "%4.0f hz", s.hz) : "idle", active ? inkC : dimC, bold: active)
@@ -1046,7 +1800,7 @@ func draw(_ cv: Canvas, _ s: LiveState, _ t: Double) {
         let blink = !muted && Int(t * 2.5) % 2 == 0
         cv.text(79 - chip.count, 21, chip, blink ? inkC : paperC, bg: blink ? faintC : inkC, bold: true)
     }
-    cv.text(2, 22, "space skip · q end", faintC)
+    cv.text(2, 22, s.scene == .midi ? "space pause · r repeat · q quit" : "space skip · q end", faintC)
     // Scroller.
     let chars = Array(scrollText)
     for x in 0..<80 {
@@ -1326,6 +2080,124 @@ func drawOutro(_ cv: Canvas, _ s: LiveState, _ t: Double) {
     }
 }
 
+func drawMidi(_ cv: Canvas, _ s: LiveState, _ t: Double) {
+    // Row 10: title on left, BPM / channels / mode flags on right.
+    var tags: [String] = [String(format: "%.0fbpm", s.midiBpm)]
+    if s.midiChannels.count <= 4 {
+        tags.append("ch " + s.midiChannels.map(String.init).joined(separator: ","))
+    } else {
+        tags.append("ch all(\(s.midiChannels.count))")
+    }
+    if s.midiTranspose != 0 { tags.append((s.midiTranspose > 0 ? "+\(s.midiTranspose)" : "\(s.midiTranspose)") + "st") }
+    if s.midiPoly { tags.append("poly") }
+    if s.midiVelocity { tags.append("vel") }
+    let meta = tags.joined(separator: " · ")
+    let maxTitleLen = max(8, 72 - meta.count)
+    let titleText = s.midiTitle.count > maxTitleLen ? String(s.midiTitle.prefix(maxTitleLen - 1)) + "…" : s.midiTitle
+    cv.text(2, 10, "▸ " + titleText, inkC, bold: true)
+    cv.text(max(2, 78 - meta.count), 10, meta, midC)
+
+    // Rows 11..16: 6-row x 62-col live scrolling piano roll + channel readout.
+    let span = max(1, s.midiMaxNote - s.midiMinNote)
+    for r in 0..<6 {
+        let y = 11 + r
+        let pitch = s.midiMaxNote - Int((Double(r) / 5.0 * Double(span)).rounded())
+        cv.text(2, y, String(midiNoteName(pitch).prefix(4)), dimC)
+        for k in 0..<62 {
+            let mask = midiRollCols[k][r]
+            if mask == 0 {
+                cv.put(6 + k, y, "·", faintC)
+            } else {
+                let isNow = k == 61 && !s.midiPaused && t - s.lastPlay < 0.12
+                let ch: Character
+                if mask == 3 { ch = isNow ? "@" : "#" }
+                else if mask == 1 { ch = isNow ? "o" : "=" }
+                else { ch = isNow ? "*" : "-" }
+                let color: UInt8 = isNow ? inkC : (mask == 2 ? bodyC : shimmer(k / 3))
+                cv.put(6 + k, y, ch, color, bold: isNow || mask != 2)
+            }
+        }
+    }
+
+    let displayChannels: [Int]
+    if s.midiChannels.count <= 3 {
+        displayChannels = s.midiChannels
+    } else {
+        let active = s.midiChannels.filter { s.midiChannelNotes[$0] != nil }
+        let idle = s.midiChannels.filter { s.midiChannelNotes[$0] == nil }
+        displayChannels = Array((active + idle).prefix(3))
+    }
+    for (i, ch) in displayChannels.enumerated() {
+        let y = 11 + i * 2
+        if let info = s.midiChannelNotes[ch] {
+            cv.text(70, y, "\(ch):", dimC)
+            cv.text(73, y, String(midiNoteName(info.note).prefix(4)), inkC, bold: true)
+            cv.text(70, y + 1, String(format: "%4.0fhz", info.hz), midC)
+        } else {
+            cv.text(70, y, "\(ch): --", faintC)
+        }
+    }
+
+    // Row 18: playback progress bar.
+    let dur = max(0.001, s.midiDuration)
+    let frac = min(1.0, max(0.0, s.midiElapsed / dur))
+    let tCur = formatTime(s.midiElapsed)
+    let tTot = formatTime(s.midiDuration)
+    var stateTag = ""
+    if s.midiPaused {
+        stateTag = "  PAUSED"
+    } else if s.midiRepeat {
+        stateTag = s.midiLoopCount > 1 ? "  LOOP #\(s.midiLoopCount)" : "  LOOP"
+    }
+    let barW = max(16, 76 - tCur.count - 1 - 1 - tTot.count - stateTag.count)
+    cv.text(2, 18, tCur, bodyC)
+    cv.text(2 + tCur.count + 1, 18, asciiBar(frac, width: barW), inkC)
+    let totX = 2 + tCur.count + 1 + barW + 1
+    cv.text(totX, 18, tTot, dimC)
+    if !stateTag.isEmpty {
+        cv.text(totX + tTot.count, 18, stateTag, inkC, bold: true)
+    }
+
+    // Row 19: Steam Controller Singer style active channel summary.
+    func channelSummary(_ ch: Int, role: String) -> String {
+        if let info = s.midiChannelNotes[ch] {
+            let rawName = midiNoteName(info.note)
+            let padded = rawName + String(repeating: " ", count: max(0, 4 - rawName.count))
+            return "ch \(ch) (\(role))  \(padded) \(String(format: "%4.0f hz", info.hz))"
+        }
+        return "ch \(ch) (\(role))  --      -   "
+    }
+    if s.midiChannels.count == 2 {
+        let line = channelSummary(s.midiChannels[0], role: "right") + "   ·   " + channelSummary(s.midiChannels[1], role: "left")
+        cv.centered(19, line, bodyC)
+    } else if s.midiChannels.count == 1 {
+        let c0 = s.midiChannels[0]
+        if let info = s.midiChannelNotes[c0] {
+            let rawName = midiNoteName(info.note)
+            let padded = rawName + String(repeating: " ", count: max(0, 4 - rawName.count))
+            cv.centered(19, "ch \(c0)  \(padded)  \(String(format: "%4.0f hz", info.hz))", bodyC)
+        } else {
+            cv.centered(19, "ch \(c0)  --", dimC)
+        }
+    } else {
+        if s.midiActiveNotes.isEmpty {
+            cv.centered(19, "waiting for notes…", dimC)
+        } else {
+            let list = s.midiActiveNotes.prefix(6).map { "ch\($0.channel):\(midiNoteName($0.note))" }.joined(separator: "  ")
+            cv.centered(19, String(list.prefix(76)), bodyC)
+        }
+    }
+
+    // Row 20: subtle hint or channel fallback notice.
+    if s.muted == false {
+        cv.centered(20, "mute your mac to hear only the trackpad", midC)
+    } else if !s.midiInfo.isEmpty {
+        cv.centered(20, String(s.midiInfo.prefix(76)), dimC)
+    } else {
+        cv.centered(20, "steam controller singer mode · trackpad haptics", dimC)
+    }
+}
+
 var renderRunning = false
 /// The scroller's position: one character per step, stepped by the frame clock so every step is even.
 var marquee = 0
@@ -1403,13 +2275,22 @@ func startKeys() {
             if c == 27 {
                 // Esc alone quits; Esc followed quickly by "[" or "O" is a sequence (a scroll, a click, an
                 // arrow key): read it to its end and ignore it.
-                guard waitForInput(ms: 30) else { requestEnd(); continue }
+                guard waitForInput(ms: 30) else {
+                    if snapshot().scene == .midi { stopRequested = true } else { requestEnd() }
+                    continue
+                }
                 var next: UInt8 = 0
                 guard read(STDIN_FILENO, &next, 1) == 1 else { continue }
                 if next == UInt8(ascii: "[") || next == UInt8(ascii: "O") {
                     var b: UInt8 = 0
                     while waitForInput(ms: 30), read(STDIN_FILENO, &b, 1) == 1 { if (0x40...0x7E).contains(b) { break } }
                 }
+                continue
+            }
+            if snapshot().scene == .midi {
+                if c == UInt8(ascii: "q") || c == UInt8(ascii: "Q") { stopRequested = true }
+                else if c == UInt8(ascii: " ") { live { $0.midiPaused.toggle() } }
+                else if c == UInt8(ascii: "r") || c == UInt8(ascii: "R") { live { $0.midiRepeat.toggle() } }
                 continue
             }
             // On the credits, F opens the X profile and stays put; any other key exits.
@@ -1534,10 +2415,15 @@ func signOff(seconds: Int, actuations: Int) {
 
 var args = Array(CommandLine.arguments.dropFirst())
 /// The value after `flag` (and removes both), or nil if the flag isn't there. A flag with no value is a mistake.
-func option(_ flag: String, example: String) -> String? {
+func option(_ flag: String, example: String, allowNegative: Bool = false) -> String? {
     guard let i = args.firstIndex(of: flag) else { return nil }
-    guard i + 1 < args.count, !args[i + 1].hasPrefix("-") else { usageError("\(flag) needs a value, like: \(flag) \(example)") }
-    let v = args[i + 1]; args.removeSubrange(i...(i + 1)); return v
+    guard i + 1 < args.count else { usageError("\(flag) needs a value, like: \(flag) \(example)") }
+    let next = args[i + 1]
+    if next.hasPrefix("-") && !(allowNegative && Int(next) != nil) {
+        usageError("\(flag) needs a value, like: \(flag) \(example)")
+    }
+    args.removeSubrange(i...(i + 1))
+    return next
 }
 func flag(_ f: String) -> Bool { if let i = args.firstIndex(of: f) { args.remove(at: i); return true }; return false }
 
@@ -1549,6 +2435,12 @@ if flag("--help") || flag("-h") {
       nospeaker                         the show (space skips a part, q goes to the end)
       nospeaker "any words"             just say something
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
+      nospeaker --midi song.mid         play a MIDI file like Steam Controller Singer
+      --channels 0,1                    MIDI channels to play (default 0,1, or "all")
+      --transpose -12                   shift pitch in semitones (-48 to 48)
+      --velocity                        scale strength by MIDI note velocity
+      --poly                            allow chords within each channel (default mono)
+      --repeat, -r                      loop the MIDI file until stopped
       --voice Daniel                    any voice from `say -v '?'`
       --dark                            white on black instead of black on white
       --plain                           no visuals
@@ -1564,20 +2456,96 @@ voiceName = option("--voice", example: "Daniel")
 if let v = voiceName, !voiceExists(v) {
     fail("There's no voice called \"\(v)\" on this Mac.\nList the voices you have with: say -v '?'", headline: "nospeaker can't use that voice.", code: 64)
 }
+let midiPath = option("--midi", example: "song.mid")
+let channelsRaw = option("--channels", example: "0,1")
+let transposeRaw = option("--transpose", example: "-12", allowNegative: true)
+let midiVelocity = flag("--velocity")
+let midiPoly = flag("--poly")
+let midiRepeat = [flag("--repeat"), flag("-r")].contains(true)
+
 applyTheme(light: !flag("--dark"))
 let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
 preferExternal = flag("--external")
 if let unknown = args.first(where: { $0.hasPrefix("-") }) { usageError("\"\(unknown)\" isn't an option.") }
 
-signal(SIGINT) { _ in requestEnd() }
+if midiPath == nil && (channelsRaw != nil || transposeRaw != nil || midiVelocity || midiPoly || midiRepeat) {
+    usageError("--channels, --transpose, --velocity, --poly, and --repeat require --midi <file>.")
+}
+
+var midiSong: MidiSong? = nil
+var midiOptions: MidiPlaybackOptions? = nil
+if let midiPath {
+    if wantsSweep || !args.isEmpty {
+        usageError("--midi can't be combined with --sweep or spoken text.")
+    }
+    var requestedChannels: [Int]? = nil
+    if let channelsRaw {
+        guard let parsed = parseChannelSpec(channelsRaw) else {
+            usageError("--channels must be \"all\" or comma-separated MIDI channels 0–15, like: --channels 0,1")
+        }
+        requestedChannels = parsed
+    }
+    var midiTranspose = 0
+    if let transposeRaw {
+        guard let n = Int(transposeRaw), (-48...48).contains(n) else {
+            usageError("--transpose must be a semitone offset between -48 and 48, like: --transpose -12")
+        }
+        midiTranspose = n
+    }
+
+    let parsedSong: MidiSong
+    do {
+        parsedSong = try parseMidiFile(at: midiPath)
+    } catch MidiParseError.unreadable(let msg) {
+        fail("Couldn't read \"\(midiPath)\": \(msg)", headline: "nospeaker couldn't open that MIDI file.")
+    } catch MidiParseError.invalidHeader {
+        fail("\"\(midiPath)\" isn't a valid Standard MIDI File (expected MThd header).", headline: "nospeaker couldn't read that MIDI file.")
+    } catch MidiParseError.truncated {
+        fail("\"\(midiPath)\" appears incomplete or corrupted.", headline: "nospeaker couldn't read that MIDI file.")
+    } catch MidiParseError.empty {
+        fail("\"\(midiPath)\" doesn't contain any playable MIDI notes.", headline: "nospeaker found nothing to play.")
+    } catch {
+        fail("Unexpected error reading \"\(midiPath)\": \(error)", headline: "nospeaker couldn't read that MIDI file.")
+    }
+
+    let (resolvedChannels, fallbackNote) = resolveMidiChannels(parsedSong, requested: requestedChannels)
+    let playableCount = parsedSong.notes.reduce(0) { $0 + (resolvedChannels.contains($1.channel) ? 1 : 0) }
+    if playableCount == 0 {
+        let populated = (0..<16).filter { parsedSong.channelCounts[$0] > 0 }.map(String.init)
+        let available = populated.isEmpty ? "none" : populated.joined(separator: ", ")
+        let chList = resolvedChannels.map(String.init).joined(separator: ", ")
+        fail("No notes found on channel(s) \(chList).\nChannels with notes in this file: \(available).", headline: "nospeaker found nothing to play on those channels.")
+    }
+
+    midiSong = parsedSong
+    midiOptions = MidiPlaybackOptions(
+        channels: resolvedChannels,
+        fallbackNote: fallbackNote,
+        transpose: midiTranspose,
+        useVelocity: midiVelocity,
+        polyphonic: midiPoly,
+        repeatSong: midiRepeat
+    )
+}
+
+if midiPath != nil {
+    signal(SIGINT) { _ in stopRequested = true }
+} else {
+    signal(SIGINT) { _ in requestEnd() }
+}
 signal(SIGTERM) { _ in stopRequested = true }
 atexit { restoreTerminal() }
 
 motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
 
-if wantsSweep || !args.isEmpty {
+if let midiPath, let midiSong, let midiOptions {
+    let interactive = isatty(STDOUT_FILENO) == 1 && isatty(STDIN_FILENO) == 1
+    let size = terminalSize()
+    let visuals = !plain && interactive && size.w >= 80 && size.h >= 24
+    playMidi(midiSong, path: midiPath, options: midiOptions, visuals: visuals)
+} else if wantsSweep || !args.isEmpty {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     if wantsSweep { print("sweeping 100 Hz → 4 kHz…"); sweep(seconds: 5) }
     if !args.isEmpty {
